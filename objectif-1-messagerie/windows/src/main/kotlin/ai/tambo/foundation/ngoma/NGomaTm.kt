@@ -8,7 +8,7 @@ import java.io.File
 
 object NGomaTm {
     // Incrémenter pour repartir d'une base vide.
-    const val DB_VERSION = 1
+    const val DB_VERSION = 2
 
     fun start() {
         File("./data/").mkdirs()
