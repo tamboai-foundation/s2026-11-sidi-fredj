@@ -30,3 +30,4 @@ Posez vos questions à votre Team Lead, puis à la formation (contact@tamboai.co
 - Test Git : Mahelyne Jeufack
 - Test Git : Luc Logabo
   Test Git : Myriaque HOUNGNIBO
+- Test Git : Nirina RABENDRAINY
