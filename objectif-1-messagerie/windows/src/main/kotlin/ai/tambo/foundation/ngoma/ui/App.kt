@@ -62,6 +62,7 @@ fun AuthScreen(account: AccountBridge, onDone: () -> Unit) {
     var id by remember { mutableStateOf("") }
     var pwd by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
 
     Box(Modifier.fillMaxSize().background(NColors.Bg), contentAlignment = Alignment.Center) {
         Card(Modifier.width(400.dp), shape = RoundedCornerShape(20.dp), elevation = 4.dp) {
@@ -82,17 +83,23 @@ fun AuthScreen(account: AccountBridge, onDone: () -> Unit) {
                     shape = RoundedCornerShape(12.dp),
                     onClick = {
                         busy = true
+                        errorText = null
                         scope.launch {
-                            if (register) account.register(name, id, pwd) else account.login(id, pwd)
-                            busy = false
-                            onDone()
+                            try {
+                                if (register) account.register(name, id, pwd) else account.login(id, pwd)
+                                onDone()
+                            } catch (e: Exception) {
+                                errorText = e.message
+                            } finally {
+                                busy = false
+                            }
                         }
                     },
                 ) { Text(if (register) "S'inscrire" else "Se connecter") }
                 TextButton(onClick = { register = !register }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
                     Text(if (register) "J'ai déjà un compte" else "Créer un compte")
                 }
-                Text("Mode démo : tout identifiant est accepté.", color = NColors.Grey, fontSize = 12.sp)
+                errorText?.let { Text(it, color = NColors.Negative, fontSize = 13.sp) }
             }
         }
     }
@@ -304,7 +311,7 @@ fun ConversationScreen(conv: Conversation, messaging: MessagingBridge) {
             contentPadding = PaddingValues(vertical = 12.dp),
         ) {
             items(messages, key = { it.id }) { m ->
-                val mine = m.authorId == 1
+                val mine = m.authorId == ME
                 val quoted = m.replyToId?.let { rid -> messages.firstOrNull { it.id == rid } }
                 Box(Modifier.fillMaxWidth(), contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart) {
                     Column(horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
