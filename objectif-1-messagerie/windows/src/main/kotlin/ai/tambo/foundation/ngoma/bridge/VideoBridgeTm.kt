@@ -1,160 +1,180 @@
 package ai.tambo.foundation.ngoma.bridge
 
-import ai.tambo.foundation.ngoma.models.Comment
-import ai.tambo.foundation.ngoma.models.CommentLike
 import ai.tambo.foundation.ngoma.models.Media
-import ai.tambo.foundation.ngoma.models.Post
+import ai.tambo.foundation.ngoma.models.Post as PostModel
 import ai.tambo.foundation.ngoma.models.PostLike
 import ai.tambo.foundation.ngoma.models.User
-import ai.tambo.foundation.ngoma.ui.ME
-import ai.tambo.tmodeler.field.media.TFile
-import ai.tambo.tmodeler.field.operation.and
 import ai.tambo.tmodeler.field.operation.eq
 import ai.tambo.tmodeler.field.operation.unaryMinus
-import ai.tambo.tmodeler.flow.TFlow
-import ai.tambo.tmodeler.ms.ext.filter
-import ai.tambo.tmodeler.ms.ext.lazy
+import ai.tambo.tmodeler.ms.ext.*
 import ai.tambo.tmodeler.scheduler.TGate
+import ai.tambo.tmodeler.scheduler.TmsScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
 
-/** Bridge TModeler des publications et de leurs interactions principales. */
-class VideoBridgeTm {
-    private val pageSize = 50
-    private val postFlow = TFlow(Post.tms, TFlow.Mode.AUTO, pageSize)
+/** Publications et mentions « j'aime » persistées avec TModeler. */
+class VideoBridgeTm(
+    private val commentStore: CommentStore = CommentStore(),
+) : VideoBridge {
+
+    private val feed = MutableStateFlow<List<Post>>(emptyList())
 
     /**
-     * Expose les publications via un TFlow en mode automatique ; l’ordre décroissant
-     * sur `publishedAt` est appliqué dans la requête TModeler.
+     * L'interface VideoBridge impose un StateFlow ; son contenu est alimenté par une requête
+     * TModeler triée en base, puis actualisé après chaque opération sur les publications.
      */
-    val posts: TFlow<Post>
-        get() = postFlow
+    override val posts: StateFlow<List<Post>> = feed
 
-    // Charge les pages du flux sur le thread de données ; AUTO enchaîne les pages.
     init {
-        TGate.data {
-            postFlow.load(
-                query = { manager, table ->
-                    manager.with(table)
-                        .lazy()
-                        .order(-table.publishedAt)
-                        .sub(pageSize, 0)
-                        .build()
-                },
-                onLoaded = {},
-            )
-        }
+        TGate.data { refreshPosts() }
+    }
+
+    /** Cherche l'utilisateur de la session dans le contexte de données TModeler. */
+    context(TmsScope)
+    private fun currentUser(): User? = User.tms.get(CurrentUser.id.toLong())
+
+    /**
+     * Recharge le fil par une requête triée en base, puis calcule les likes à partir
+     * des lignes PostLike plutôt que d'un compteur enregistré sur Post.
+     */
+    context(TmsScope)
+    private fun refreshPosts() {
+        val rows = PostModel.tms.build { order(-it.publishedAt) }
+        feed.value = rows.map { toScreen(it) }
     }
 
     /**
-     * Crée une publication avec ou sans média. Le fichier est encapsulé dans un
-     * Media uniquement s'il est fourni ; l'auteur est l'utilisateur de ME.
+     * Convertit une publication persistée en modèle d'affichage ; les relations facultatives
+     * ne sont lues qu'après available(), et les identifiants de likes viennent de PostLike.
      */
-    fun publish(caption: String, file: String? = null) {
-        TGate.data {
-            val author = currentUser()
-            val media = file?.takeIf { it.isNotBlank() }?.let { path ->
-                Media().apply {
-                    // TODO: vérifier avec le Lead (R1) que le sélecteur fournit un chemin String compatible avec TFile.
-                    file_ = TFile(path)
-                }.also { it.save() }
+    context(TmsScope)
+    private fun toScreen(post: PostModel): Post {
+        check(post.author.available()) { "La publication ${post._id_} n'a pas d'auteur disponible." }
+        val mediaPath = if (post.media.available()) MediaStorage.pathOf(post.media_) else ""
+        val likes = PostLike.tms.build { filter(it.post eq post) }
+            .map { like ->
+                check(like.user.available()) { "Le like ${like._id_} n'a pas d'utilisateur disponible." }
+                like.user_.uiId
             }
+            .toSet()
 
-            Post().apply {
-                author_ = author
-                caption_ = caption
-                if (media != null) media_ = media
-                publishedAt_ = System.currentTimeMillis().toInt()
-            }.save()
-        }
+        return Post(
+            id = post._id_,
+            authorId = post.author_.uiId,
+            caption = post.caption_,
+            mediaPath = mediaPath,
+            time = post.publishedAt_.toLong(),
+            edited = post.edited_,
+            likes = likes,
+        )
     }
 
     /**
-     * Modifie la légende seulement si l'utilisateur courant est l'auteur.
-     * Le marqueur `edited` n'est activé que si le texte a réellement changé.
+     * Crée un média uniquement si un chemin non vide est fourni, puis enregistre la publication.
+     * Une légende seule est valide ; un chemin fourni mais introuvable produit une erreur explicite.
      */
-    fun editPost(postId: Long, caption: String) {
-        TGate.data {
-            val post = Post.tms.get(postId)
-            requireAuthor(post, currentUser())
+    override fun publish(caption: String, mediaPath: String?): Post {
+        val created = runBlocking {
+            TGate.dataResult<Post?>(null) {
+                val author = checkNotNull(currentUser()) { "Aucun utilisateur n'est connecté." }
+                val media: Media? = mediaPath
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { path ->
+                        checkNotNull(MediaStorage.save(path)) { "Le fichier média est introuvable : $path" }
+                    }
 
-            if (post.caption_ != caption) {
-                post.caption_ = caption
+                val post = PostModel()
+                post.author_ = author
+                post.caption_ = caption.trim()
+                if (media != null) post.media_ = media
+                post.publishedAt_ = System.currentTimeMillis()
+                post.save()
+
+                refreshPosts()
+                toScreen(post)
+            }
+        }
+        return checkNotNull(created) { "La publication n'a pas pu être créée." }
+    }
+
+    /**
+     * Modifie la légende seulement si la publication existe et que l'utilisateur connecté
+     * en est l'auteur ; le drapeau edited ne change que si la légende a effectivement changé.
+     */
+    override fun editPost(postId: Long, caption: String) {
+        TGate.data {
+            val post = PostModel.tms.get(postId) ?: return@data
+            if (!post.author.available() || post.author_._id_ != CurrentUser.id.toLong()) return@data
+
+            val cleanCaption = caption.trim()
+            if (post.caption_ != cleanCaption) {
+                post.caption_ = cleanCaption
                 post.edited_ = true
                 post.update()
+                refreshPosts()
             }
         }
     }
 
     /**
-     * Supprime une publication uniquement pour son auteur, ainsi que ses likes,
-     * commentaires et likes de commentaires avant de supprimer la publication.
+     * Supprime une publication uniquement pour son auteur, ainsi que ses likes et tous
+     * ses commentaires/likes de commentaires via CommentStore avant de retirer le post.
      */
-    fun removePost(postId: Long) {
+    override fun removePost(postId: Long) {
         TGate.data {
-            val post = Post.tms.get(postId)
-            requireAuthor(post, currentUser())
+            val post = PostModel.tms.get(postId) ?: return@data
+            if (!post.author.available() || post.author_._id_ != CurrentUser.id.toLong()) return@data
 
-            val postLikeTable = PostLike.tms.lambda
-            PostLike.tms.with(postLikeTable)
-                .lazy()
-                .filter(postLikeTable.post eq post)
-                .build()
-                .forEach { it.delete() }
-
-            // TODO: déléguer à CommentStore quand R5 sera disponible
-            // TODO: vérifier avec le Lead (R1) les noms des relations de Comment et CommentLike.
-            val commentTable = Comment.tms.lambda
-            val comments = Comment.tms.with(commentTable)
-                .lazy()
-                .filter(commentTable.post eq post)
-                .build()
-
-            comments.forEach { comment ->
-                val commentLikeTable = CommentLike.tms.lambda
-                CommentLike.tms.with(commentLikeTable)
-                    .lazy()
-                    .filter(commentLikeTable.comment eq comment)
-                    .build()
-                    .forEach { it.delete() }
-                comment.delete()
-            }
-
+            PostLike.tms.build { filter(it.post eq post) }.forEach { it.delete() }
+            commentStore.removeAllOf(post)
             post.delete()
+            refreshPosts()
         }
     }
 
     /**
-     * Bascule le like de l'utilisateur courant pour une publication ; une requête
-     * filtrée sur publication et utilisateur garantit l'unicité du couple.
+     * Bascule le like de l'utilisateur connecté ; la recherche sur le couple post/utilisateur
+     * avant création évite les doublons, et retire toutes les lignes existantes en cas de retrait.
      */
-    fun toggleLike(postId: Long) {
+    override fun toggleLike(postId: Long) {
         TGate.data {
-            val post = Post.tms.get(postId)
-            val user = currentUser()
-            val likeTable = PostLike.tms.lambda
-            val existingLikes = PostLike.tms.with(likeTable)
-                .lazy()
-                .filter((likeTable.post eq post) and (likeTable.user eq user))
-                .build()
-
-            if (existingLikes.isNotEmpty()) {
-                existingLikes.forEach { it.delete() }
-            } else {
-                PostLike().apply {
-                    post_ = post
-                    user_ = user
-                    createdAt_ = System.currentTimeMillis().toInt()
-                }.save()
+            val post = PostModel.tms.get(postId) ?: return@data
+            val user = currentUser() ?: return@data
+            val existing = PostLike.tms.build {
+                filter((it.post eq post) and (it.user eq user))
             }
+
+            if (existing.isEmpty()) {
+                val like = PostLike()
+                like.post_ = post
+                like.user_ = user
+                like.createdAt_ = System.currentTimeMillis()
+                like.save()
+            } else {
+                existing.forEach { it.delete() }
+            }
+            refreshPosts()
         }
     }
 
-    /** Résout ME par son identifiant local TModeler dans le thread de données. */
-    private fun currentUser(): User = User.tms.get(ME.toLong())
+    /** Délègue la lecture des commentaires et réponses au store R5. */
+    override fun comments(postId: Long): StateFlow<List<PostComment>> =
+        commentStore.comments(postId)
 
-    /** Refuse l'action si la relation auteur n'est pas résolue ou ne désigne pas ME. */
-    private fun requireAuthor(post: Post, user: User) {
-        check(post.author.available() && post.author_.id == user.id) {
-            "Seul l'auteur de la publication peut effectuer cette action."
-        }
-    }
+    /** Délègue la création d'un commentaire ou d'une réponse au store R5. */
+    override fun addComment(postId: Long, text: String, parentId: Long?) =
+        commentStore.add(postId, text, parentId)
+
+    /** Délègue la modification d'un commentaire et sa vérification d'auteur au store R5. */
+    override fun editComment(commentId: Long, text: String) =
+        commentStore.edit(commentId, text)
+
+    /** Délègue la suppression douce d'un commentaire et sa vérification d'auteur au store R5. */
+    override fun removeComment(commentId: Long) =
+        commentStore.remove(commentId)
+
+    /** Délègue la bascule du like d'un commentaire au store R5. */
+    override fun toggleCommentLike(commentId: Long) =
+        commentStore.toggleLike(commentId)
 }
