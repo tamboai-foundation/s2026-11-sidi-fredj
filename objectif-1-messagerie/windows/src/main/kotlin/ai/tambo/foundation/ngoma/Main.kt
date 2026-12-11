@@ -16,9 +16,9 @@ import androidx.compose.ui.window.rememberWindowState
 
 // Point de bascule mock -> TModeler : remplacer ces trois instances par des implémentations TModeler.
 object Bridges {
-    val account: AccountBridge = AccountBridgeMock()
+    val account: AccountBridge = AccountBridgeTM()
     val messaging: MessagingBridge = MessagingBridgeMock()
-    val video: VideoBridge = VideoBridgeMock()
+    val video: VideoBridge = VideoBridgeTM()
 }
 
 fun main() {
