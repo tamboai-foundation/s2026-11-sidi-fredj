@@ -79,6 +79,9 @@ fun VideosScreen(account: AccountBridge, video: VideoBridge) {
     val shown = if (mineOnly) posts.filter { it.authorId == ME } else posts
     val listState = rememberLazyListState()
 
+    // Quand une nouvelle publication arrive en tête, on remonte en haut du fil pour la montrer.
+    LaunchedEffect(shown.firstOrNull()?.id) { listState.scrollToItem(0) }
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (shown.isEmpty()) {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {

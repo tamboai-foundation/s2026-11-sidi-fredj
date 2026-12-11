@@ -222,7 +222,9 @@ internal fun hour(t: Long): String = SimpleDateFormat("HH:mm").format(Date(t))
 
 @Composable
 private fun ConversationRow(c: Conversation, messaging: MessagingBridge, selected: Boolean, onClick: () -> Unit) {
-    val last = messaging.lastMessage(c.id)
+    // On observe la liste des messages : l'aperçu se met à jour dès qu'un message est envoyé ou supprimé.
+    val messages by messaging.messages(c.id).collectAsState()
+    val last = messages.lastOrNull { !it.deleted }
     Row(
         Modifier.fillMaxWidth()
             .background(if (selected) NColors.Brand50 else Color.Transparent)
