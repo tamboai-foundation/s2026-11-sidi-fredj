@@ -128,7 +128,12 @@ class VideoBridgeTm(
 
             PostLike.tms.build { filter(it.post eq post) }.forEach { it.delete() }
             commentStore.removeAllOf(post)
+            val media = if (post.media.available()) post.media_ else null
             post.delete()
+            if (media != null) {
+                java.io.File(MediaStorage.pathOf(media)).delete()
+                media.delete()
+            }
             refreshPosts()
         }
     }
